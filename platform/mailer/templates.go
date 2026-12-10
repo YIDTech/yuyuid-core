@@ -2,7 +2,9 @@ package mailer
 
 import (
 	"bytes"
+	"fmt"
 	htmltemplate "html/template"
+	"sync"
 	texttemplate "text/template"
 )
 
@@ -20,6 +22,16 @@ type TemplateData struct {
 	ActionURL string
 	ForgotURL string
 	ValidFor  string
+	Extra     map[string]any
+}
+
+// TemplateSpec defines a transactional email template that can be registered
+// or overridden by downstream projects.
+type TemplateSpec struct {
+	Subject string
+	Text    string
+	HTML    string
+	RawHTML bool // When true, HTML is parsed standalone instead of wrapped in htmlLayout.
 }
 
 type template struct {
@@ -27,6 +39,8 @@ type template struct {
 	text    *texttemplate.Template
 	html    *htmltemplate.Template
 }
+
+var tplMu sync.RWMutex
 
 const htmlLayout = `<!doctype html><html lang="en"><body style="margin:0;padding:24px;background:#f5f5f5;font-family:Arial,Helvetica,sans-serif;color:#1f1f1f">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
@@ -86,13 +100,55 @@ If this wasn't you, ignore this email. Your account has not changed.
 	},
 }
 
+func parseHTML(body string, rawHTML bool) (*htmltemplate.Template, error) {
+	if rawHTML {
+		return htmltemplate.New("html").Parse(body)
+	}
+	t, err := htmltemplate.New("layout").Parse(htmlLayout)
+	if err != nil {
+		return nil, err
+	}
+	return t.Parse(body)
+}
+
 func mustHTML(body string) *htmltemplate.Template {
-	t := htmltemplate.Must(htmltemplate.New("layout").Parse(htmlLayout))
-	return htmltemplate.Must(t.Parse(body))
+	t, err := parseHTML(body, false)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+// RegisterTemplate compiles and registers (or overrides) an email template for kind.
+func RegisterTemplate(kind Kind, spec TemplateSpec) error {
+	if kind == "" {
+		return fmt.Errorf("mailer: template kind is required")
+	}
+	txt, err := texttemplate.New("t").Parse(spec.Text)
+	if err != nil {
+		return fmt.Errorf("mailer: parse text template %q: %w", kind, err)
+	}
+	htm, err := parseHTML(spec.HTML, spec.RawHTML)
+	if err != nil {
+		return fmt.Errorf("mailer: parse html template %q: %w", kind, err)
+	}
+	tplMu.Lock()
+	templates[kind] = template{subject: spec.Subject, text: txt, html: htm}
+	tplMu.Unlock()
+	return nil
+}
+
+// MustRegisterTemplate is like RegisterTemplate but panics on error, intended for init().
+func MustRegisterTemplate(kind Kind, spec TemplateSpec) {
+	if err := RegisterTemplate(kind, spec); err != nil {
+		panic(err)
+	}
 }
 
 func Render(kind Kind, to string, data TemplateData) (Message, error) {
+	tplMu.RLock()
 	tpl, ok := templates[kind]
+	tplMu.RUnlock()
 	if !ok {
 		return Message{}, ErrUnknownTemplate
 	}
