@@ -1,0 +1,8 @@
+# Go
+*.test
+*.out
+vendor/
+
+# IDE
+.idea/
+.vscode/

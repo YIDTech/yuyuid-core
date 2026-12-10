@@ -1,0 +1,214 @@
+package middleware
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v2"
+	"gorm.io/gorm"
+
+	"github.com/YIDTech/yuyuid-core/config"
+	"github.com/YIDTech/yuyuid-core/platform/keycloak"
+	"github.com/YIDTech/yuyuid-core/utils/response"
+)
+
+// TokenVerifier verifies an access token (implemented by *keycloak.Verifier).
+type TokenVerifier interface {
+	Verify(ctx context.Context, rawToken string) (keycloak.VerifiedClaims, error)
+}
+
+// RequireAuth authenticates requests in "keycloak" mode (verified RS256 access
+// token, identity = sub) or "dev" mode (local only). When db is non-nil, it
+// ensures the user row exists in PostgreSQL and rejects soft-deleted accounts.
+func RequireAuth(cfg *config.Config, db *gorm.DB, verifier TokenVerifier) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		var principal *Principal
+
+		if cfg.Auth.Mode == config.AuthModeKeycloak {
+			if verifier == nil {
+				return response.ServiceUnavailable("auth.credential.unavailable")
+			}
+			claims, err := verifier.Verify(c.UserContext(), extractBearer(c.Get(fiber.HeaderAuthorization)))
+			if err != nil {
+				return authFailure(c, err)
+			}
+			principal = principalFromClaims(claims)
+		} else {
+			principal = authenticateDev(c, cfg)
+		}
+
+		if db != nil {
+			deleted, err := ensureUser(c.UserContext(), db, principal)
+			if err != nil {
+				slog.Error("auth: failed to provision user", "error", err, "requestId", c.Locals("requestId"))
+				return response.Internal("general.update.failure")
+			}
+			if deleted {
+				return response.Unauthorized("auth.credential.invalid")
+			}
+		}
+
+		setUser(c, principal)
+		return c.Next()
+	}
+}
+
+// RequireRoles guards a route by Keycloak realm roles (chain it after RequireAuth).
+func RequireRoles(roles ...string) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		u := User(c)
+		if u == nil {
+			return response.Unauthorized("auth.headers.token.notfound")
+		}
+		if !hasAnyRole(u.Roles, roles) {
+			return response.Forbidden("auth.permission.denied")
+		}
+		return c.Next()
+	}
+}
+
+func authFailure(c *fiber.Ctx, err error) error {
+	reqID, _ := c.Locals("requestId").(string)
+	switch {
+	case errors.Is(err, keycloak.ErrJWKSUnavailable):
+		slog.Warn("auth: signing keys unavailable", "reason", err.Error(), "requestId", reqID)
+		return response.ServiceUnavailable("auth.credential.unavailable")
+	case errors.Is(err, keycloak.ErrTokenExpired):
+		return response.NewError(fiber.StatusUnauthorized, response.CodeTokenExpired, "auth.credential.expired")
+	default:
+		slog.Info("auth: bearer credential rejected", "reason", err.Error(), "requestId", reqID)
+		return response.Unauthorized("auth.credential.invalid")
+	}
+}
+
+func principalFromClaims(claims keycloak.VerifiedClaims) *Principal {
+	return &Principal{
+		UserID:    claims.Sub,
+		Username:  claims.Username,
+		Email:     claims.Email,
+		Name:      firstNonEmpty(claims.Name, claims.Username, claims.Sub),
+		ClientID:  claims.ClientID,
+		SessionID: claims.SessionID,
+		Scope:     claims.Scope,
+		Roles:     claims.Roles,
+	}
+}
+
+type devClaims struct {
+	Sub               string `json:"sub"`
+	Name              string `json:"name"`
+	PreferredUsername string `json:"preferred_username"`
+	Email             string `json:"email"`
+	RealmAccess       struct {
+		Roles []string `json:"roles"`
+	} `json:"realm_access"`
+}
+
+func authenticateDev(c *fiber.Ctx, cfg *config.Config) *Principal {
+	p := &Principal{}
+
+	if raw := extractBearer(c.Get(fiber.HeaderAuthorization)); raw != "" {
+		if claims := decodeUnverifiedClaims(raw); claims != nil && strings.TrimSpace(claims.Sub) != "" {
+			p.UserID = strings.TrimSpace(claims.Sub)
+			p.Username = strings.TrimSpace(claims.PreferredUsername)
+			p.Name = firstNonEmpty(claims.Name, claims.PreferredUsername)
+			p.Email = strings.TrimSpace(claims.Email)
+			p.Roles = claims.RealmAccess.Roles
+		}
+	}
+
+	if headerUID := strings.TrimSpace(c.Get("x-user-id")); headerUID != "" {
+		p.UserID = headerUID
+	}
+
+	if p.UserID == "" {
+		p.UserID = cfg.Auth.DevUserID
+		if p.Name == "" {
+			p.Name = cfg.Auth.DevUserName
+		}
+		if p.Email == "" {
+			p.Email = cfg.Auth.DevUserEmail
+		}
+		if len(p.Roles) == 0 {
+			p.Roles = cfg.Auth.DevUserRoles
+		}
+	}
+	if p.Name == "" {
+		p.Name = p.UserID
+	}
+	return p
+}
+
+func extractBearer(header string) string {
+	header = strings.TrimSpace(header)
+	if len(header) > 7 && strings.EqualFold(header[:7], "Bearer ") {
+		return strings.TrimSpace(header[7:])
+	}
+	return ""
+}
+
+func decodeUnverifiedClaims(raw string) *devClaims {
+	parts := strings.Split(raw, ".")
+	if len(parts) < 2 {
+		return nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims devClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil
+	}
+	return &claims
+}
+
+func ensureUser(ctx context.Context, db *gorm.DB, p *Principal) (deleted bool, err error) {
+	var row struct {
+		DeletedAt *time.Time `gorm:"column:deleted_at"`
+	}
+	res := db.WithContext(ctx).
+		Table("users").
+		Select("deleted_at").
+		Where("id = ?", p.UserID).
+		Limit(1).
+		Scan(&row)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	if res.RowsAffected > 0 {
+		return row.DeletedAt != nil, nil
+	}
+
+	now := time.Now().UTC()
+	err = db.WithContext(ctx).Exec(`
+		INSERT INTO users (id, name, email, avatar_url, created_at, updated_at)
+		VALUES (?, ?, ?, NULL, ?, ?)
+		ON CONFLICT (id) DO NOTHING
+	`, p.UserID, p.Name, p.Email, now, now).Error
+	return false, err
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func hasAnyRole(owned, required []string) bool {
+	for _, r := range required {
+		if slices.Contains(owned, r) {
+			return true
+		}
+	}
+	return false
+}
