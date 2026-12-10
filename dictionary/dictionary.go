@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"regexp"
 	"strings"
 	"sync"
@@ -67,6 +68,39 @@ func Register(locale Locale, entries map[string]string) {
 	}
 	for k, v := range entries {
 		table[k] = v
+	}
+}
+
+// RegisterJSON parses a JSON object of key->message translations and merges it
+// into locale, allowing projects to override or extend core messages.
+func RegisterJSON(locale Locale, raw []byte) error {
+	table := map[string]string{}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		return fmt.Errorf("dictionary: invalid JSON for locale %q: %w", locale, err)
+	}
+	Register(locale, table)
+	return nil
+}
+
+// RegisterFS loads per-locale JSON files from fsys (e.g., an embed.FS or
+// os.DirFS at project level) and merges them into the dictionary.
+func RegisterFS(fsys fs.FS, files map[Locale]string) error {
+	for locale, path := range files {
+		raw, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return fmt.Errorf("dictionary: cannot read %s: %w", path, err)
+		}
+		if err := RegisterJSON(locale, raw); err != nil {
+			return fmt.Errorf("dictionary: cannot parse %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// MustRegisterFS is like RegisterFS but panics on error, intended for init().
+func MustRegisterFS(fsys fs.FS, files map[Locale]string) {
+	if err := RegisterFS(fsys, files); err != nil {
+		panic(err)
 	}
 }
 

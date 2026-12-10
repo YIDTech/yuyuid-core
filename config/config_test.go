@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +104,28 @@ func TestValidateAccountFlows(t *testing.T) {
 	c.SMTP.Host = ""
 	if err := c.Validate(); err != nil {
 		t.Fatalf("disabled flows need nothing: %v", err)
+	}
+}
+
+func TestLoadWithOptions(t *testing.T) {
+	t.Setenv("APP_NAME", "")
+	t.Setenv("DB_NAME", "")
+
+	cfg, err := LoadWithOptions(
+		WithDefaultAppName("orders-service"),
+		WithDefaultDBName("orders_db"),
+	)
+	if err != nil {
+		t.Fatalf("LoadWithOptions: %v", err)
+	}
+	if cfg.App.Name != "orders-service" || cfg.DB.Name != "orders_db" {
+		t.Fatalf("unexpected defaults: app=%q db=%q", cfg.App.Name, cfg.DB.Name)
+	}
+
+	_, err = LoadWithOptions(WithCustomValidator(func(*Config) error {
+		return errors.New("custom project check failed")
+	}))
+	if err == nil || !strings.Contains(err.Error(), "custom project check failed") {
+		t.Fatalf("expected custom validator error, got %v", err)
 	}
 }

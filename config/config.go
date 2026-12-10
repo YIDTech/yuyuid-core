@@ -81,12 +81,68 @@ type SMTPConfig struct {
 	RequireTLS bool
 }
 
-func Load() (*Config, error) {
+// Option customizes core config defaults or adds project-level validation.
+type Option func(*loadOptions)
+
+type loadOptions struct {
+	defaultAppName string
+	defaultDBName  string
+	validators     []func(*Config) error
+}
+
+// WithDefaultAppName overrides the fallback APP_NAME when unset in env.
+func WithDefaultAppName(name string) Option {
+	return func(o *loadOptions) {
+		if strings.TrimSpace(name) != "" {
+			o.defaultAppName = strings.TrimSpace(name)
+		}
+	}
+}
+
+// WithDefaultDBName overrides the fallback DB_NAME when unset in env.
+func WithDefaultDBName(name string) Option {
+	return func(o *loadOptions) {
+		if strings.TrimSpace(name) != "" {
+			o.defaultDBName = strings.TrimSpace(name)
+		}
+	}
+}
+
+// WithCustomValidator appends project-level validation executed after core Validate().
+func WithCustomValidator(fn func(*Config) error) Option {
+	return func(o *loadOptions) {
+		if fn != nil {
+			o.validators = append(o.validators, fn)
+		}
+	}
+}
+
+// LoadDotEnv loads a .env file if present, ignoring missing-file errors.
+func LoadDotEnv() {
 	_ = godotenv.Load()
+}
+
+func Load() (*Config, error) {
+	return LoadWithOptions()
+}
+
+// LoadWithOptions loads core configuration with optional project defaults and validators.
+func LoadWithOptions(opts ...Option) (*Config, error) {
+	LoadDotEnv()
+
+	lo := loadOptions{
+		defaultAppName: "boilerplate-service-go",
+		defaultDBName:  "boilerplate_go",
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&lo)
+		}
+	}
 
 	cfg := &Config{
 		App: AppConfig{
-			Name:             utils.GetEnv("APP_NAME", "boilerplate-service-go"),
+			Name:             utils.GetEnv("APP_NAME", lo.defaultAppName),
 			Env:              utils.GetEnv("APP_ENV", "development"),
 			Port:             utils.GetEnv("PORT", "8080"),
 			URL:              strings.TrimRight(utils.GetEnv("APP_URL", "http://localhost:8080"), "/"),
@@ -97,7 +153,7 @@ func Load() (*Config, error) {
 			Port:     utils.GetEnv("DB_PORT", "5432"),
 			User:     utils.GetEnv("DB_USER", "postgres"),
 			Password: utils.GetEnvRaw("DB_PASSWORD", "postgres"),
-			Name:     utils.GetEnv("DB_NAME", "boilerplate_go"),
+			Name:     utils.GetEnv("DB_NAME", lo.defaultDBName),
 			SSLMode:  utils.GetEnv("DB_SSLMODE", "disable"),
 		},
 		Redis: RedisConfig{
@@ -138,6 +194,11 @@ func Load() (*Config, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	for _, fn := range lo.validators {
+		if err := fn(cfg); err != nil {
+			return nil, err
+		}
 	}
 	return cfg, nil
 }

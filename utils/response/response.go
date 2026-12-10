@@ -3,11 +3,31 @@ package response
 import (
 	"errors"
 	"log/slog"
+	"sync"
 
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/YIDTech/yuyuid-core/dictionary"
 )
+
+// ErrorMapper maps a domain or infrastructure error to a structured *APIError.
+// Return (nil, false) to pass through to subsequent mappers.
+type ErrorMapper func(err error) (*APIError, bool)
+
+var (
+	mapperMu     sync.RWMutex
+	errorMappers []ErrorMapper
+)
+
+// RegisterErrorMapper registers a project-level error mapper executed by ErrorHandler.
+func RegisterErrorMapper(fn ErrorMapper) {
+	if fn == nil {
+		return
+	}
+	mapperMu.Lock()
+	errorMappers = append(errorMappers, fn)
+	mapperMu.Unlock()
+}
 
 func Locale(c *fiber.Ctx) dictionary.Locale {
 	if v, ok := c.Locals("locale").(dictionary.Locale); ok && dictionary.Has(v) {
@@ -95,18 +115,18 @@ func firstParams(params []dictionary.Params) dictionary.Params {
 
 func ErrorHandler(c *fiber.Ctx, err error) error {
 	if apiErr, ok := errors.AsType[*APIError](err); ok {
-		var errBody any
-		if apiErr.Fields != nil {
-			errBody = apiErr.Fields
+		return writeAPIError(c, apiErr)
+	}
+
+	mapperMu.RLock()
+	mappers := make([]ErrorMapper, len(errorMappers))
+	copy(mappers, errorMappers)
+	mapperMu.RUnlock()
+
+	for _, mapErr := range mappers {
+		if apiErr, matched := mapErr(err); matched && apiErr != nil {
+			return writeAPIError(c, apiErr)
 		}
-		return JSON(c, apiErr.Status, Envelope{
-			Schema: Schema{
-				Code:    apiErr.Code,
-				Errors:  errBody,
-				Message: Msg(c, apiErr.Message, apiErr.Params),
-			},
-			Data: nil,
-		})
 	}
 
 	if fe, ok := errors.AsType[*fiber.Error](err); ok {
@@ -125,5 +145,20 @@ func ErrorHandler(c *fiber.Ctx, err error) error {
 			Message: err.Error(),
 			Code:    CodeInternal,
 		},
+	})
+}
+
+func writeAPIError(c *fiber.Ctx, apiErr *APIError) error {
+	var errBody any
+	if apiErr.Fields != nil {
+		errBody = apiErr.Fields
+	}
+	return JSON(c, apiErr.Status, Envelope{
+		Schema: Schema{
+			Code:    apiErr.Code,
+			Errors:  errBody,
+			Message: Msg(c, apiErr.Message, apiErr.Params),
+		},
+		Data: nil,
 	})
 }

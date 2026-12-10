@@ -18,9 +18,46 @@ import (
 	"github.com/YIDTech/yuyuid-core/utils/response"
 )
 
+// AppOption customizes the Fiber application built by NewAppWithOptions.
+type AppOption func(*appOptions)
+
+type appOptions struct {
+	fiberConfigHooks []func(*fiber.Config)
+	appHooks         []func(app *fiber.App, v1 fiber.Router)
+}
+
+// WithFiberConfig lets a service tweak Fiber settings (e.g., BodyLimit or timeouts).
+func WithFiberConfig(fn func(*fiber.Config)) AppOption {
+	return func(o *appOptions) {
+		if fn != nil {
+			o.fiberConfigHooks = append(o.fiberConfigHooks, fn)
+		}
+	}
+}
+
+// WithRouterHook lets a service mount custom middleware or routes on app / v1.
+func WithRouterHook(fn func(app *fiber.App, v1 fiber.Router)) AppOption {
+	return func(o *appOptions) {
+		if fn != nil {
+			o.appHooks = append(o.appHooks, fn)
+		}
+	}
+}
+
 // NewApp builds the Fiber application: global middleware, health/readiness probes,
 // the centralized error handler, and every registered module under /api/v1.
 func NewApp(cfg *config.Config, log *slog.Logger, db *gorm.DB, rdb *platformredis.Client) (*fiber.App, error) {
+	return NewAppWithOptions(cfg, log, db, rdb)
+}
+
+// NewAppWithOptions is like NewApp but accepts project-level AppOption hooks.
+func NewAppWithOptions(cfg *config.Config, log *slog.Logger, db *gorm.DB, rdb *platformredis.Client, opts ...AppOption) (*fiber.App, error) {
+	var ao appOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&ao)
+		}
+	}
 	var verifier middleware.TokenVerifier
 	if cfg.Auth.Mode == config.AuthModeKeycloak {
 		var cache keycloak.Cache
@@ -50,13 +87,18 @@ func NewApp(cfg *config.Config, log *slog.Logger, db *gorm.DB, rdb *platformredi
 		}, nil)
 	}
 
-	app := fiber.New(fiber.Config{
+	fiberCfg := fiber.Config{
 		AppName:      cfg.App.Name,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
 		ErrorHandler: response.ErrorHandler,
-	})
+	}
+	for _, hook := range ao.fiberConfigHooks {
+		hook(&fiberCfg)
+	}
+
+	app := fiber.New(fiberCfg)
 
 	app.Use(requestid.New(requestid.Config{ContextKey: "requestId"}))
 	app.Use(recover.New())
@@ -88,6 +130,9 @@ func NewApp(cfg *config.Config, log *slog.Logger, db *gorm.DB, rdb *platformredi
 
 	for _, m := range buildModules(deps) {
 		m.RegisterRoutes(v1)
+	}
+	for _, hook := range ao.appHooks {
+		hook(app, v1)
 	}
 
 	return app, nil
